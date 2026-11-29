@@ -46,7 +46,6 @@
 #include <mutex>
 #include <optional>
 #include <queue>
-#include <sstream>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -404,8 +403,7 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
         prop_info* pi = (prop_info*)__system_property_find(name.c_str());
         if (pi != nullptr) {
             // ro.* properties are actually "write-once", unless the system decides to
-            if (StartsWith(name, "ro.") && !weaken_prop_override_security &&
-                !StartsWith(name, "ro.boot.vbmeta.")) {
+            if (StartsWith(name, "ro.") && !weaken_prop_override_security) {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
@@ -502,22 +500,6 @@ bool CheckControlPropertyPerms(const std::string& name, const std::string& value
     return CheckMacPerms(control_string_full, target_context_full, source_context.c_str(), cr);
 }
 
-static bool is_exempt(const std::string& name, const std::string& source_context) {
-    static constexpr const char* const kExemptionList[] = {
-            "persist.sys.",
-            "logpersistd",
-            "ro.boot.vbmeta.",
-    };
-
-    for (const char* exempt : kExemptionList) {
-        if (name.find(exempt) != std::string::npos ||
-            source_context.find(exempt) != std::string::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // This returns one of the enum of PROP_SUCCESS or PROP_ERROR*.
 uint32_t CheckPermissions(const std::string& name, const std::string& value,
                           const std::string& source_context, const ucred& cr, std::string* error) {
@@ -540,8 +522,7 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
     const char* type = nullptr;
     property_info_area->GetPropertyInfo(name.c_str(), &target_context, &type);
 
-    if (!is_exempt(name, source_context) &&
-        !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
+    if (!CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
         // Info about contexts are available also in the selinux denials in the kernel message,
         // but they may be suppressed by the ratelimiter, in which case this log from init can be
         // helpful.
@@ -1218,6 +1199,9 @@ static void SetSafetyNetProps() {
     std::string error;
     uint32_t res;
 
+    // App-scoped spoofing of ro.build.type, ro.debuggable, ro.adb.secure, ro.secure, and
+    // ro.oem_unlock_supported is handled by bionic/libc/bionic/custom_rom_hide.cpp so init's
+    // RomDebugEnabled() and system_server's OemLockService continue to observe real build state.
     const std::pair<const char*, const char*> props[] = {
             {"ro.boot.flash.locked", "1"},
             {"ro.boot.vbmeta.device_state", "locked"},
@@ -1228,22 +1212,9 @@ static void SetSafetyNetProps() {
             {"ro.boot.veritymode", "enforcing"},
             {"ro.boot.warranty_bit", "0"},
             {"ro.warranty_bit", "0"},
-            {"ro.debuggable", "0"},
-            {"ro.force.debuggable", "0"},
-            {"ro.adb.secure", "1"},
-            {"ro.secure", "1"},
-            {"ro.bootimage.build.type", "user"},
-            {"ro.build.type", "user"},
             {"ro.build.keys", "release-keys"},
             {"ro.build.tags", "release-keys"},
             {"ro.system.build.tags", "release-keys"},
-            {"ro.product.build.type", "user"},
-            {"ro.system_dlkm.build.type", "user"},
-            {"ro.odm.build.type", "user"},
-            {"ro.system.build.type", "user"},
-            {"ro.system_ext.build.type", "user"},
-            {"ro.vendor.build.type", "user"},
-            {"ro.vendor_dlkm.build.type", "user"},
             {"ro.bootimage.build.tags", "release-keys"},
             {"ro.odm.build.tags", "release-keys"},
             {"ro.product.build.tags", "release-keys"},
@@ -1255,7 +1226,6 @@ static void SetSafetyNetProps() {
             {"vendor.boot.vbmeta.device_state", "locked"},
             {"vendor.boot.verifiedbootstate", "green"},
             {"oplusboot.verifiedbootstate", "green"},
-            {"ro.oem_unlock_supported", "0"},
             {"ro.crypto.state", "encrypted"},
             {"ro.is_ever_orange", "0"},
             {"ro.secureboot.devicelock", "1"},
@@ -1330,9 +1300,13 @@ static void LoadDebugProperties() {
     uint32_t res;
 
     std::string debug_value = GetProperty(DEBUG_PROP, "0");
+    bool is_user_build = GetProperty("ro.build.type", "") == "user";
     bool debug_enabled = RomDebugEnabled();
     LOG(INFO) << DEBUG_PROP << " = " << debug_value
-              << (debug_value == "1" && !debug_enabled ? " (ignored on user builds)" : "");
+              << (debug_value == "1" && is_user_build ? " (ignored on user builds)" : "");
+    if (is_user_build) {
+        return;
+    }
 
     const std::pair<const char*, const char*> debug_props[] = {
             {"service.adb.root", debug_enabled ? "1" : "0"},
@@ -1375,34 +1349,6 @@ static void LoadReleaseBuildProperties() {
         } else {
             LOG(ERROR) << "Failed to set property '" << FLAVOR_PROP << "' to '" << flavor_value
                        << "': err=" << res << " (" << error << ")";
-        }
-    }
-
-    const char* DISPLAY_ID_PROP = "ro.build.display.id";
-    std::string display_id = GetProperty(DISPLAY_ID_PROP, "");
-
-    if (!display_id.empty()) {
-        std::istringstream iss(display_id);
-        std::string token;
-        std::string numeric_build;
-
-        while (iss >> token) {
-            if (token.find('.') != std::string::npos &&
-                std::any_of(token.begin(), token.end(), ::isdigit)) {
-                numeric_build = token;
-                break;
-            }
-        }
-
-        if (!numeric_build.empty()) {
-            res = PropertySetNoSocket(DISPLAY_ID_PROP, numeric_build, &error);
-            if (res == PROP_SUCCESS) {
-                LOG(INFO) << "Property '" << DISPLAY_ID_PROP << "' set to '" << numeric_build
-                          << "'";
-            } else {
-                LOG(ERROR) << "Failed to set property '" << DISPLAY_ID_PROP << "' to '"
-                           << numeric_build << "': err=" << res << " (" << error << ")";
-            }
         }
     }
 }
